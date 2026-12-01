@@ -324,6 +324,64 @@ def ler_campo_por_name(page: Page, cdp, name_attr: str) -> str:
     return cdp_h.read_value(cdp, node)
 
 
+# ---------------------------------------------------------------------------
+# Custo MAT (pedido do usuário 01/12/2026): quando Depósito Origem e Depósito
+# Destino são DIFERENTES, copia o "Custo MAT" da linha de origem (que o
+# Innovaro preenche NEGATIVO) pra linha de destino, com valor POSITIVO.
+# O `name` do campo ainda não foi confirmado ao vivo — por isso o campo é
+# localizado pelo aria-label (contém "Custo MAT") ou pelo name definido em
+# DESMANCHE_CAMPO_CUSTO_MAT no .env, se precisar forçar. Se não achar, rode
+# `python innovaro_desmanche.py --diag` e veja o name certo no dump.
+# ---------------------------------------------------------------------------
+
+CAMPO_CUSTO_MAT = os.getenv("DESMANCHE_CAMPO_CUSTO_MAT", "")
+
+
+def _normalizar(texto) -> str:
+    return " ".join(str(texto or "").split()).upper()
+
+
+def depositos_diferentes(transferencia: dict) -> bool:
+    return _normalizar(transferencia["deposito_origem"]) != _normalizar(transferencia["deposito_destino"])
+
+
+def _name_do_campo_custo_mat(cdp) -> str:
+    if CAMPO_CUSTO_MAT:
+        return CAMPO_CUSTO_MAT
+    alvo = re.compile(r"custo\s*mat", re.IGNORECASE)
+    node = cdp_h.find_node(
+        cdp,
+        lambda tag, attrs: tag in ("INPUT", "TEXTAREA")
+        and (alvo.search(attrs.get("aria-label", "")) or alvo.search(attrs.get("name", ""))),
+    )
+    if node is None or not cdp_h.node_attrs(node).get("name"):
+        raise RuntimeError(
+            'Campo "Custo MAT" não encontrado na tela. Rode "python innovaro_desmanche.py --diag" '
+            "e coloque o name do campo em DESMANCHE_CAMPO_CUSTO_MAT no .env."
+        )
+    return cdp_h.node_attrs(node)["name"]
+
+
+def _custo_positivo(valor: str) -> str:
+    """'-1.234,56' -> '1234,56' (sem sinal e sem separador de milhar, pra
+    digitação não ser mal interpretada pelo campo numérico)."""
+    texto = str(valor or "").strip().replace(" ", "")
+    texto = texto.lstrip("-").rstrip("-").replace("(", "").replace(")", "")
+    return texto.replace(".", "")
+
+
+def _num_br(valor) -> float:
+    """'1.234,56' / '-1234,56' -> float (0.0 se vazio/inválido)."""
+    texto = str(valor or "").strip().replace(" ", "").replace(".", "").replace(",", ".")
+    negativo = texto.startswith("-") or texto.endswith("-") or texto.startswith("(")
+    texto = texto.strip("-()")
+    try:
+        numero = round(float(texto), 6)
+    except ValueError:
+        return 0.0
+    return -numero if negativo else numero
+
+
 def _preencher_campos_movimentacao(page: Page, cdp, deposito: str, recurso: str, quantidade, log,
                                    etapa: str = "") -> None:
     """Preenche Movimentação (data), Depósito, Recurso e Quantidade da linha
@@ -397,6 +455,19 @@ def estagio2_lancar_transferencia(page: Page, transferencia: dict, log=print) ->
         etapa=transferencia.get("etapa_origem", ""),
     )
 
+    # Custo MAT: lido ainda na linha de origem (depois do "Inserir" o cartão
+    # passa a mostrar a 2a linha). Só quando os depósitos são diferentes.
+    custo_destino = ""
+    copiar_custo = depositos_diferentes(transferencia)
+    if copiar_custo:
+        aguardar_erp_pronto(page, wait_ms=800)
+        name_custo = _name_do_campo_custo_mat(cdp)
+        custo_origem = ler_campo_por_name(page, cdp, name_custo)
+        log(f"    Custo MAT (origem): {custo_origem}")
+        custo_destino = _custo_positivo(custo_origem)
+        if _num_br(custo_destino) == 0:
+            raise RuntimeError(f"Custo MAT da origem veio vazio/zerado ({custo_origem!r}) — nada pra copiar.")
+
     log('  Apertando "Inserir" pra liberar a 2a linha...')
     clicar_botao_da_grade(page, cdp, GRADE_MOVIMENTACOES, "Inserir", timeout_ms=TIMEOUT_INSERIR_MS)
     aguardar_erp_pronto(page, wait_ms=800)
@@ -410,6 +481,14 @@ def estagio2_lancar_transferencia(page: Page, transferencia: dict, log=print) ->
         transferencia["deposito_destino"], transferencia["recurso_destino"], transferencia["qt_destino"],
         log,
     )
+
+    if copiar_custo:
+        valor = preencher_campo_por_name(page, cdp, name_custo, custo_destino)
+        log(f"    Custo MAT (destino): {valor}")
+        if _num_br(valor) != _num_br(custo_destino) or _num_br(valor) <= 0:
+            raise RuntimeError(f"Custo MAT do destino ficou {valor!r} em vez de {custo_destino!r} (positivo).")
+    else:
+        log("    Depósitos iguais — Custo MAT não copiado.")
 
     return {"chave_origem": chave_origem, "chave_entrada": chave_entrada}
 
@@ -449,6 +528,30 @@ def estagio3_gravar(page: Page, log=print) -> None:
 
     aguardar_erp_pronto(page, wait_ms=1500)
     log("  Gravado.")
+
+
+def fechar_aba_transferencia(page: Page, log=print) -> None:
+    """Fecha a(s) aba(s) internas do Innovaro de "Transferência simples de
+    recurso" (pedido do usuário 01/12/2026: ao terminar uma linha com
+    sucesso, fecha a aba e recomeça). Toda abertura via pesquisa do sistema
+    cria uma aba NOVA — sem fechar, acumulam abas e a busca de campos via CDP
+    pode pegar o campo da aba antiga (mesmo padrão de
+    conf_impostos/main.py::fechar_abas_de)."""
+    padrao = re.compile(rf"^{re.escape(NOME_PROCESSO)}", re.IGNORECASE)
+    fechadas = 0
+    for _ in range(10):
+        aba = page.get_by_role("tab", name=padrao)
+        if aba.count() == 0:
+            break
+        try:
+            aba.first.get_by_role("button", name="Fechar").click()
+        except Exception:
+            break
+        page.wait_for_timeout(500)
+        fechadas += 1
+    aguardar_erp_pronto(page, wait_ms=500)
+    if fechadas:
+        log(f"  Aba \"{NOME_PROCESSO}\" fechada.")
 
 
 LOGS_DIR = BASE_DIR / "logs_dom"

@@ -25,6 +25,7 @@ padrão usado em baixa_cte/interface.py.
 
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, scrolledtext
 
@@ -107,9 +108,8 @@ def etapa_processar_primeira_linha(gravar_de_verdade: bool, fila: queue.Queue) -
     linhas pendentes em sequência, uma de cada vez — abre a tela de novo
     (estagio1) pra cada uma, preenche, grava, confirma o modal de sucesso e
     marca "ok" na coluna G dessa linha (sheets_client.marcar_concluida)
-    antes de passar pra próxima (pedido do usuário 2026-10-19). Para no
-    primeiro erro (não segue gravando linhas se uma falhar), mas deixa o
-    navegador aberto pra inspeção."""
+    antes de passar pra próxima (pedido do usuário 2026-10-19). Em erro,
+    reinicia o navegador e continua — ver _processar_gravando."""
     log = fila.put
     try:
         linhas = sheets_client.buscar_transferencias()
@@ -117,10 +117,12 @@ def etapa_processar_primeira_linha(gravar_de_verdade: bool, fila: queue.Queue) -
             log("Nenhuma linha pendente na aba 'Página1' — nada pra processar.")
             return
 
-        if not gravar_de_verdade:
-            linhas = linhas[:1]
-        log(f"{len(linhas)} linha(s) pendente(s) a processar.")
+        if gravar_de_verdade:
+            log(f"{len(linhas)} linha(s) pendente(s) a processar.")
+            _processar_gravando(log)
+            return
 
+        transferencia = linhas[0]
         with sync_playwright() as p:
             browser = p.chromium.launch(channel="chrome", headless=False, slow_mo=innovaro.SLOW_MO)
             context = browser.new_context(viewport={"width": 1600, "height": 900})
@@ -130,29 +132,15 @@ def etapa_processar_primeira_linha(gravar_de_verdade: bool, fila: queue.Queue) -
                 log("Fazendo login...")
                 innovaro.login(page)
                 log("Login concluído.")
-
-                for indice, transferencia in enumerate(linhas, start=1):
-                    log(f"--- Linha {indice}/{len(linhas)} (planilha linha {transferencia['linha_sheet']}): {_descricao_transferencia(transferencia)} ---")
-
-                    innovaro.estagio1_abrir_transferencia(page, log=log)
-                    log("Tela aberta.")
-
-                    chaves = innovaro.estagio2_lancar_transferencia(page, transferencia, log=log)
-
-                    if gravar_de_verdade:
-                        log("Gravando de verdade no Innovaro...")
-                        innovaro.estagio3_gravar(page, log=log)
-                        sheets_client.marcar_concluida(
-                            transferencia["linha_sheet"],
-                            chave_origem=chaves.get("chave_origem", ""),
-                            chave_entrada=chaves.get("chave_entrada", ""),
-                        )
-                        log(f"Linha {transferencia['linha_sheet']} marcada 'ok' na planilha (chaves {chaves['chave_origem']} / {chaves['chave_entrada']}).")
+                log(f"--- Planilha linha {transferencia['linha_sheet']}: {_descricao_transferencia(transferencia)} ---")
+                innovaro.estagio1_abrir_transferencia(page, log=log)
+                log("Tela aberta.")
+                innovaro.estagio2_lancar_transferencia(page, transferencia, log=log)
             except Exception as erro:
                 log(f"ERRO: {erro}")
 
-            # Navegador fica aberto pra revisão — só termina quando o
-            # usuário fechar a janela.
+            # Modo teste: navegador fica aberto pra revisão — só termina
+            # quando o usuário fechar a janela.
             while browser.is_connected():
                 try:
                     page.wait_for_timeout(1000)
@@ -162,6 +150,138 @@ def etapa_processar_primeira_linha(gravar_de_verdade: bool, fila: queue.Queue) -
         log(f"ERRO: {erro}")
     finally:
         fila.put(FIM_DO_LOG)
+
+
+MAX_TENTATIVAS_POR_LINHA = 3
+MAX_FALHAS_LOGIN = 3
+PAUSA_ANTES_DE_REINICIAR_S = 5
+
+
+def _marcar_concluida_com_retentativa(transferencia: dict, chaves: dict, log) -> bool:
+    for tentativa in range(1, 4):
+        try:
+            sheets_client.marcar_concluida(
+                transferencia["linha_sheet"],
+                chave_origem=chaves.get("chave_origem", ""),
+                chave_entrada=chaves.get("chave_entrada", ""),
+            )
+            return True
+        except Exception as erro:
+            log(f"  Falha ao marcar 'ok' na planilha (tentativa {tentativa}/3): {erro}")
+            time.sleep(3)
+    return False
+
+
+def _processar_gravando(log) -> None:
+    """Grava TODAS as linhas pendentes. A cada linha gravada com sucesso,
+    fecha a aba e recomeça relendo a planilha (pedido do usuário
+    01/12/2026). Em QUALQUER erro (ex.: "Error Locator..."), fecha o
+    navegador, abre de novo, refaz o login e continua — em vez de ficar
+    congelado esperando o usuário fechar a janela (pedido 01/12/2026).
+
+    Proteções contra gravar em dobro / loop infinito:
+      - Erro DURANTE o "Gravar" (pode ter gravado sem o modal de sucesso
+        aparecer): a linha NÃO é tentada de novo — fica pra conferência
+        manual no Innovaro.
+      - Gravou mas não conseguiu marcar "ok" na planilha: idem.
+      - Mesma linha falhando MAX_TENTATIVAS_POR_LINHA vezes seguidas no
+        preenchimento: pula ela e segue com as outras.
+      - Login falhando MAX_FALHAS_LOGIN vezes seguidas: para tudo."""
+    puladas: dict = {}   # linha_sheet -> motivo
+    falhas: dict = {}    # linha_sheet -> nº de erros no preenchimento
+    falhas_login = 0
+    gravadas = 0
+
+    def pendentes() -> list:
+        return [l for l in sheets_client.buscar_transferencias() if l["linha_sheet"] not in puladas]
+
+    terminou = False
+    while not terminou:
+        if not pendentes():
+            break
+
+        transferencia = None
+        fase = "login"
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="chrome", headless=False, slow_mo=innovaro.SLOW_MO)
+            try:
+                context = browser.new_context(viewport={"width": 1600, "height": 900})
+                page = context.new_page()
+
+                log("Fazendo login...")
+                innovaro.login(page)
+                log("Login concluído.")
+                falhas_login = 0
+
+                while True:
+                    transferencia = None
+                    fase = "preenchimento"
+                    linhas = pendentes()
+                    if not linhas:
+                        terminou = True
+                        break
+                    transferencia = linhas[0]
+                    linha = transferencia["linha_sheet"]
+                    log(f"--- Planilha linha {linha} ({len(linhas)} pendente(s)): "
+                        f"{_descricao_transferencia(transferencia)} ---")
+
+                    innovaro.estagio1_abrir_transferencia(page, log=log)
+                    log("Tela aberta.")
+                    chaves = innovaro.estagio2_lancar_transferencia(page, transferencia, log=log)
+
+                    fase = "gravacao"
+                    log("Gravando de verdade no Innovaro...")
+                    innovaro.estagio3_gravar(page, log=log)
+                    gravadas += 1
+
+                    fase = "planilha"
+                    if _marcar_concluida_com_retentativa(transferencia, chaves, log):
+                        log(f"Linha {linha} marcada 'ok' na planilha (chaves {chaves['chave_origem']} / {chaves['chave_entrada']}).")
+                    else:
+                        puladas[linha] = (
+                            f"GRAVADA no Innovaro (chaves {chaves['chave_origem']} / {chaves['chave_entrada']}) "
+                            "mas NÃO marcada 'ok' na planilha — marque manualmente"
+                        )
+                        log(f"ATENÇÃO: linha {linha} {puladas[linha]}.")
+                    falhas.pop(linha, None)
+
+                    fase = "fechar_aba"
+                    innovaro.fechar_aba_transferencia(page, log=log)
+                    log("Recomeçando...")
+            except Exception as erro:
+                log(f"ERRO: {erro}")
+                if fase == "login":
+                    falhas_login += 1
+                    if falhas_login >= MAX_FALHAS_LOGIN:
+                        log(f"Login falhou {falhas_login} vezes seguidas — parando.")
+                        terminou = True
+                elif transferencia is not None and fase == "gravacao":
+                    linha = transferencia["linha_sheet"]
+                    puladas[linha] = "erro DURANTE o Gravar — confira no Innovaro se gravou ou não antes de reprocessar"
+                    log(f"ATENÇÃO: linha {linha}: {puladas[linha]}. Não será tentada de novo.")
+                elif transferencia is not None and fase == "preenchimento":
+                    linha = transferencia["linha_sheet"]
+                    falhas[linha] = falhas.get(linha, 0) + 1
+                    if falhas[linha] >= MAX_TENTATIVAS_POR_LINHA:
+                        puladas[linha] = f"{falhas[linha]} erros seguidos (último: {erro})"
+                        log(f"Linha {linha} pulada: {puladas[linha]}.")
+                    else:
+                        log(f"Linha {linha} vai ser tentada de novo ({falhas[linha]}/{MAX_TENTATIVAS_POR_LINHA}).")
+                if not terminou:
+                    log(f"Reiniciando navegador em {PAUSA_ANTES_DE_REINICIAR_S}s...")
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+        if not terminou:
+            time.sleep(PAUSA_ANTES_DE_REINICIAR_S)
+
+    log(f"Fim: {gravadas} linha(s) gravada(s).")
+    if puladas:
+        log(f"{len(puladas)} linha(s) NÃO concluída(s) — conferir manualmente:")
+        for linha, motivo in puladas.items():
+            log(f"  Linha {linha}: {motivo}")
 
 
 class Interface:
