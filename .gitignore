@@ -1,0 +1,21 @@
+# Segredos (service account Google, Innovaro) — NUNCA remover.
+.env
+.env.*
+!.env.example
+
+# Diagnósticos/prints de telas reais do Innovaro
+logs_dom/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editores / ferramentas / SO
+.vscode/
+.idea/
+.claude/
+.playwright-mcp/
+Thumbs.db
+desktop.ini
